@@ -307,8 +307,8 @@ private:
     void load_weights() {
         const auto & source = *source_;
         is_gpu_ = execution_.backend_type() != core::BackendType::Cpu;
-        // Matrices run F16 on GPUs and F32 on the CPU (zac.cpp:227); everything else loads as F32.
-        const auto mat_storage = is_gpu_ ? assets::TensorStorageType::F16 : assets::TensorStorageType::F32;
+        // Matrices keep their GGUF storage type (Q8_0 or F16) on CPU and F16 on GPU; everything else loads as F32.
+        const auto mat_storage = is_gpu_ ? assets::TensorStorageType::F16 : assets::TensorStorageType::Native;
         store_ = std::make_unique<core::BackendWeightStore>(execution_.backend(), execution_.backend_type(),
                                                             "zonos3.decoder.weights", 16 * 1024 * 1024);
         auto plain = [&](const std::string & name, std::vector<int64_t> shape) {

@@ -63,6 +63,7 @@ private:
     std::unique_ptr<WaveEncoder> wave_encoder_;  // loaded with the first clip to encode
     int stream_chunk_frames_ = 16;
     runtime::CacheSlots<uint64_t, std::vector<float>> latents_cache_;
+    runtime::CacheSlots<uint64_t, std::vector<float>> refcomp_cache_;
     runtime::TaskRequest defaults_;
 };
 

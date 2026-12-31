@@ -103,6 +103,9 @@ read_speech_request(const Value &body, const SpeechRequestContext &context) {
   add_option_from_json(request.options, body, "max_steps", "max_steps");
   add_option_from_json(request.options, body, "repetition_penalty",
                        "repetition_penalty");
+  add_option_from_json(request.options, body, "reference_cfg", "reference_cfg");
+  add_option_from_json(request.options, body, "instruction_cfg", "instruction_cfg");
+  add_option_from_json(request.options, body, "tag_cfg", "tag_cfg");
   add_option_from_json(request.options, body, "guidance_scale",
                        "guidance_scale");
   add_option_from_json(request.options, body, "num_inference_steps",

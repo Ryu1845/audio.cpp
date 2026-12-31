@@ -11,7 +11,7 @@
 namespace engine::models::zonos3::small {
 
 // Which head a feed evaluates on its last row.
-enum class Head { None, Audio, Text };
+enum class Head { None, Audio, Text, Hidden };
 
 struct BackboneOptions {
     moe::EngineConfig moe = [] {
@@ -34,8 +34,11 @@ public:
     Backbone & operator=(const Backbone &) = delete;
 
     // Starts a sequence: (re)allocates state for `capacity_rows` positions (1..n_ctx_train) when it grows, then zeroes
-    // every KV cache and GDN state. position() becomes 0.
-    void begin(int capacity_rows);
+    // every KV cache and GDN state for `branches` independent CFG slots (1..4). Active branch becomes 0, position() 0.
+    void begin(int capacity_rows, int branches = 1);
+
+    // Zero-copy switch to branch `branch` (0..branches-1).
+    void select_branch(int branch);
 
     // Feeds `n` rows at positions position() .. position()+n-1 (prefill in chunks when n > 1).
     // rows: row-major [n][n_codebooks + 1] ids (10 audio columns, then the text column).
@@ -45,6 +48,10 @@ public:
     //   Text = [text_vocab]; None leaves `logits` untouched.
     void feed(const int32_t * rows, int n, const float * overrides, const uint8_t * override_mask, Head head,
               std::vector<float> & logits);
+
+    // Evaluates the audio head in one batched GEMM over `batch` post-AttnRes hidden rows [batch][n_embd] F32.
+    // Writes soft-capped F32 logits [batch][n_codebooks * audio_vocab] into `logits`.
+    void eval_audio_head_batch(const float * hiddens, int batch, std::vector<float> & logits);
 
     int position() const;
     int capacity() const;

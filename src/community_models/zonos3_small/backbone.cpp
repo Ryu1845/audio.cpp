@@ -71,31 +71,47 @@ public:
     }
 
     ~Impl() {
-        graphs_.clear();
-        offload_.clear();
+        slots_.clear();
+        audio_head_graphs_.clear();
     }
 
-    void begin(int capacity_rows) {
+    void begin(int capacity_rows, int branches = 1) {
         if (capacity_rows <= 0 || capacity_rows > hp_.n_ctx_train) {
             throw std::runtime_error("zonos3_small: backbone capacity must be 1.." + std::to_string(hp_.n_ctx_train));
         }
+        if (branches < 1 || branches > 8) {
+            throw std::runtime_error("zonos3_small: backbone branches must be 1..8");
+        }
         const int capacity = std::min(hp_.n_ctx_train, (capacity_rows + kPrefillChunk - 1) / kPrefillChunk * kPrefillChunk);
         if (capacity > capacity_) {
-            graphs_.clear();
-            offload_.clear();
-            state_buffer_.reset();
-            state_context_.reset();
+            slots_.clear();
             capacity_ = capacity;
-            allocate_state();
         }
-        ggml_backend_buffer_clear(state_buffer_.get(), 0);
-        position_ = 0;
+        while (static_cast<int>(slots_.size()) < branches) {
+            slots_.push_back(allocate_slot());
+        }
+        for (int b = 0; b < branches; ++b) {
+            ggml_backend_buffer_clear(slots_[b]->state_buffer.get(), 0);
+            slots_[b]->position = 0;
+        }
+        active_branch_ = 0;
+        bind_active_slot(0);
         resources_->begin_generation();
+    }
+
+    void select_branch(int branch) {
+        if (branch < 0 || branch >= static_cast<int>(slots_.size())) {
+            throw std::runtime_error("zonos3_small: branch index out of range");
+        }
+        if (branch == active_branch_) return;
+        slots_[active_branch_]->position = position_;
+        active_branch_ = branch;
+        bind_active_slot(branch);
     }
 
     void feed(const int32_t * rows, int n, const float * overrides, const uint8_t * override_mask, Head head,
               std::vector<float> & logits) {
-        if (!state_buffer_) throw std::runtime_error("zonos3_small: begin() must precede feed()");
+        if (slots_.empty()) throw std::runtime_error("zonos3_small: begin() must precede feed()");
         if (rows == nullptr || n <= 0) throw std::runtime_error("zonos3_small: feed needs at least one row");
         if (n > capacity_ - position_) throw std::runtime_error("zonos3_small: backbone capacity exceeded");
         if (override_mask != nullptr && overrides == nullptr) {
@@ -135,6 +151,15 @@ public:
                 ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * sizeof(float));
             }
         }
+    }
+
+    void eval_audio_head_batch(const float * hiddens, int batch, std::vector<float> & logits) {
+        if (batch <= 0) throw std::runtime_error("zonos3_small: eval_audio_head_batch needs batch >= 1");
+        auto & g = audio_head_graph(batch);
+        ggml_backend_tensor_set(g.input, hiddens, 0, static_cast<size_t>(batch) * static_cast<size_t>(hp_.n_embd) * sizeof(float));
+        g.prepared->compute();
+        logits.resize(static_cast<size_t>(ggml_nelements(g.logits)));
+        ggml_backend_tensor_get(g.logits, logits.data(), 0, logits.size() * sizeof(float));
     }
 
     int position() const { return position_; }
@@ -422,31 +447,51 @@ private:
         }
     }
 
+    struct BranchSlot {
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> state_context{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> state_buffer{nullptr, ggml_backend_buffer_free};
+        std::vector<ggml_tensor *> keys, values, gdn_states, gdn_history;
+        ggml_tensor * bank_sources = nullptr;
+        ggml_tensor * bank_scores = nullptr;
+        std::vector<std::unique_ptr<ForwardGraph>> graphs;
+        std::vector<std::unique_ptr<OffloadGraph>> offload;
+        int position = 0;
+    };
+
     // KV caches and GDN states for capacity_ rows, plus the AttnRes bank of one prefill chunk.
-    void allocate_state() {
+    std::unique_ptr<BranchSlot> allocate_slot() {
+        auto slot = std::make_unique<BranchSlot>();
         const size_t tensors = static_cast<size_t>(2 * attention_layers_ + 2 * gdn_layers_ + 2);
-        state_context_.reset(ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}));
-        if (!state_context_) throw std::runtime_error("zonos3_small: cannot allocate backbone state metadata");
-        auto * g = state_context_.get();
+        slot->state_context.reset(ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}));
+        if (!slot->state_context) throw std::runtime_error("zonos3_small: cannot allocate backbone state metadata");
+        auto * g = slot->state_context.get();
         const int S = hp_.gdn_head_dim;
         const int channels = (2 * hp_.gdn_k_heads + hp_.gdn_v_heads) * S;
-        keys_.clear();
-        values_.clear();
-        gdn_states_.clear();
-        gdn_history_.clear();
         for (int i = 0; i < attention_layers_; ++i) {
-            keys_.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, hp_.head_dim, capacity_, hp_.n_head_kv));
-            values_.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, hp_.head_dim, capacity_, hp_.n_head_kv));
+            slot->keys.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, hp_.head_dim, capacity_, hp_.n_head_kv));
+            slot->values.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, hp_.head_dim, capacity_, hp_.n_head_kv));
         }
         for (int i = 0; i < gdn_layers_; ++i) {
-            gdn_states_.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, static_cast<int64_t>(S) * S * hp_.gdn_v_heads, 1, 1));
-            gdn_history_.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, hp_.gdn_conv_kernel - 1, channels, 1));
+            slot->gdn_states.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, static_cast<int64_t>(S) * S * hp_.gdn_v_heads, 1, 1));
+            slot->gdn_history.push_back(ggml_new_tensor_3d(g, GGML_TYPE_F32, hp_.gdn_conv_kernel - 1, channels, 1));
         }
-        bank_sources_ = ggml_new_tensor_3d(g, GGML_TYPE_F32, bank_entries(), hp_.n_embd, kPrefillChunk);
-        bank_scores_ = ggml_new_tensor_3d(g, GGML_TYPE_F32, queries(), bank_entries(), kPrefillChunk);
-        state_buffer_.reset(ggml_backend_alloc_ctx_tensors(g, execution_.backend()));
-        if (!state_buffer_) throw std::runtime_error("zonos3_small: cannot allocate backbone state");
-        debug::timing_log_scalar("zonos3_small.state_mb", ggml_backend_buffer_get_size(state_buffer_.get()) / (1024.0 * 1024.0));
+        slot->bank_sources = ggml_new_tensor_3d(g, GGML_TYPE_F32, bank_entries(), hp_.n_embd, kPrefillChunk);
+        slot->bank_scores = ggml_new_tensor_3d(g, GGML_TYPE_F32, queries(), bank_entries(), kPrefillChunk);
+        slot->state_buffer.reset(ggml_backend_alloc_ctx_tensors(g, execution_.backend()));
+        if (!slot->state_buffer) throw std::runtime_error("zonos3_small: cannot allocate backbone state");
+        debug::timing_log_scalar("zonos3_small.state_mb", ggml_backend_buffer_get_size(slot->state_buffer.get()) / (1024.0 * 1024.0));
+        return slot;
+    }
+
+    void bind_active_slot(int branch) {
+        auto & s = *slots_[branch];
+        keys_ = s.keys;
+        values_ = s.values;
+        gdn_states_ = s.gdn_states;
+        gdn_history_ = s.gdn_history;
+        bank_sources_ = s.bank_sources;
+        bank_scores_ = s.bank_scores;
+        position_ = s.position;
     }
 
     GraphInputs make_inputs(moe::MoePreparedGraph & prepared, int rows) const {
@@ -571,13 +616,48 @@ private:
     }
 
     // output_norm, the requested head on the last row and the logit softcap.
+    // Head::Hidden returns the post-AttnRes hidden row directly (F32 [n_embd]) for batched CFG head eval.
     ggml_tensor * head_logits(core::ModuleBuildContext & ctx, ggml_tensor * mixed, int rows, Head head) const {
         auto * g = ctx.ggml;
         auto * last = rows == 1 ? mixed
             : ggml_view_2d(g, mixed, hp_.n_embd, 1, mixed->nb[1], static_cast<size_t>(rows - 1) * mixed->nb[1]);
+        if (head == Head::Hidden) return ggml_cont(g, last);
         auto * h = rms_weighted(ctx, last, output_norm_);
         auto * logits = mul_mat_f32(g, (head == Head::Audio ? output_audio_ : output_text_).weight.tensor, h);
         return ggml_scale(g, ggml_tanh(g, ggml_scale(g, logits, 1.0f / hp_.logit_softcap)), hp_.logit_softcap);
+    }
+
+    struct AudioHeadGraph {
+        int batch = 0;
+        std::unique_ptr<core::PreparedGraph> prepared;
+        ggml_tensor * input = nullptr;
+        ggml_tensor * logits = nullptr;
+    };
+
+    AudioHeadGraph & audio_head_graph(int batch) {
+        for (auto & g : audio_head_graphs_) {
+            if (g->batch == batch) return *g;
+        }
+        auto out = std::make_unique<AudioHeadGraph>();
+        out->batch = batch;
+        constexpr size_t kHeadNodes = 128;
+        const size_t metadata = ggml_graph_overhead_custom(kHeadNodes, false) + kHeadNodes * ggml_tensor_overhead();
+        out->prepared = std::make_unique<core::PreparedGraph>(execution_, core::PreparedGraphConfig{
+            "zonos3_small.audio_head_batch", metadata, kHeadNodes, 16 * ggml_tensor_overhead()});
+        auto * pg = out->prepared->persistent_build_context().ggml;
+        out->input = ggml_new_tensor_2d(pg, GGML_TYPE_F32, hp_.n_embd, batch);
+        ggml_set_input(out->input);
+        out->prepared->allocate_persistent();
+        auto & ctx = out->prepared->build_context();
+        auto * gg = ctx.ggml;
+        auto * h = rms_weighted(ctx, out->input, output_norm_);
+        auto * logits = mul_mat_f32(gg, output_audio_.weight.tensor, h);
+        out->logits = ggml_scale(gg, ggml_tanh(gg, ggml_scale(gg, logits, 1.0f / hp_.logit_softcap)), hp_.logit_softcap);
+        ggml_set_output(out->logits);
+        ggml_build_forward_expand(out->prepared->graph(), out->logits);
+        out->prepared->allocate();
+        audio_head_graphs_.push_back(std::move(out));
+        return *audio_head_graphs_.back();
     }
 
     // Graphs other than the full chunk and the single row are tails; keep at most one tail shape.
@@ -590,10 +670,11 @@ private:
     }
 
     ForwardGraph & forward_graph(int rows, Head head) {
-        for (auto & graph : graphs_) {
+        auto & graphs = slots_[active_branch_]->graphs;
+        for (auto & graph : graphs) {
             if (graph->rows == rows && graph->head == head) return *graph;
         }
-        drop_other_tails(graphs_, rows);
+        drop_other_tails(graphs, rows);
         auto out = std::make_unique<ForwardGraph>();
         out->rows = rows;
         out->head = head;
@@ -628,17 +709,18 @@ private:
             ggml_build_forward_expand(graph, out->logits);
         }
         out->prepared->allocate();
-        graphs_.push_back(std::move(out));
-        return *graphs_.back();
+        graphs.push_back(std::move(out));
+        return *graphs.back();
     }
 
     OffloadGraph & offload_graph(int rows, Head head) {
-        for (auto & graph : offload_) {
+        auto & offload = slots_[active_branch_]->offload;
+        for (auto & graph : offload) {
             if (graph->rows == rows && graph->head == head) return *graph;
         }
-        drop_other_tails(offload_, rows);
-        offload_.push_back(build_offload(rows, head));
-        return *offload_.back();
+        drop_other_tails(offload, rows);
+        offload.push_back(build_offload(rows, head));
+        return *offload.back();
     }
 
     std::unique_ptr<OffloadGraph> build_offload(int T, Head head) {
@@ -768,13 +850,12 @@ private:
     std::vector<int32_t> ids_host_, positions_host_, kv_rows_host_;
     std::vector<float> keep_host_, overrides_host_;
     std::vector<ggml_fp16_t> mask_host_;
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> state_context_{nullptr, ggml_free};
-    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> state_buffer_{nullptr, ggml_backend_buffer_free};
+    std::vector<std::unique_ptr<BranchSlot>> slots_;
+    std::vector<std::unique_ptr<AudioHeadGraph>> audio_head_graphs_;
+    int active_branch_ = 0;
     std::vector<ggml_tensor *> keys_, values_, gdn_states_, gdn_history_;
     ggml_tensor * bank_sources_ = nullptr;  // F32 [bank entries, n_embd, chunk rows], entries transposed
     ggml_tensor * bank_scores_ = nullptr;   // F32 [queries, bank entries, chunk rows]
-    std::vector<std::unique_ptr<ForwardGraph>> graphs_;
-    std::vector<std::unique_ptr<OffloadGraph>> offload_;
 };
 
 Backbone::Backbone(std::shared_ptr<const Assets> assets, core::ExecutionContext & execution, BackboneOptions options)
@@ -782,11 +863,16 @@ Backbone::Backbone(std::shared_ptr<const Assets> assets, core::ExecutionContext 
 
 Backbone::~Backbone() = default;
 
-void Backbone::begin(int capacity_rows) { impl_->begin(capacity_rows); }
+void Backbone::begin(int capacity_rows, int branches) { impl_->begin(capacity_rows, branches); }
+void Backbone::select_branch(int branch) { impl_->select_branch(branch); }
 
 void Backbone::feed(const int32_t * rows, int n, const float * overrides, const uint8_t * override_mask, Head head,
                     std::vector<float> & logits) {
     impl_->feed(rows, n, overrides, override_mask, head, logits);
+}
+
+void Backbone::eval_audio_head_batch(const float * hiddens, int batch, std::vector<float> & logits) {
+    impl_->eval_audio_head_batch(hiddens, batch, logits);
 }
 
 int Backbone::position() const { return impl_->position(); }

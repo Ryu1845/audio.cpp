@@ -10,7 +10,9 @@
 #include "engine/community_models/zonos3_small/wave_encoder.h"
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/resampling.h"
+#include "engine/framework/audio/wav_reader.h"
 #include "engine/framework/debug/trace.h"
+#include "engine/framework/io/json.h"
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/moe_options.h"
 #include "engine/framework/runtime/options.h"
@@ -24,6 +26,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -195,6 +198,7 @@ Session::Session(runtime::TaskSpec task, const runtime::SessionOptions & options
     const auto slots = runtime::parse_i64_option(session, {"zonos3_small.voice_cache_slots"}).value_or(4);
     if (slots < 0) throw std::runtime_error("zonos3_small.voice_cache_slots must be >= 0");
     latents_cache_.set_capacity(static_cast<size_t>(slots));
+    refcomp_cache_.set_capacity(32);
     stream_chunk_frames_ = static_cast<int>(runtime::parse_positive_i64_option(session, {"zonos3_small.stream_chunk_frames"}, 16));
     if (stream_chunk_frames_ > 64) throw std::runtime_error("zonos3_small.stream_chunk_frames must be 1..64");
     // The wave encoder and the reference compressor run on the CPU unless the plan places them on the session backend.
@@ -275,40 +279,133 @@ std::vector<float> Session::encode_audio(const std::vector<float> & mono) {
 
 namespace {
 
+struct CfgTwin {
+    Prompt prompt;
+    float scale = 1.0f;
+};
+
+bool has_bracket_tag(const std::string & text) {
+    static const std::regex kBracketTag(R"(\[[^\[\]\n]{1,60}\])");
+    return std::regex_search(text, kBracketTag);
+}
+
+std::string strip_bracket_tags(const std::string & text) {
+    static const std::regex kBracketTag(R"(\[[^\[\]\n]{1,60}\])");
+    static const std::regex kMultiSpace(R"([ \t]{2,})");
+    static const std::regex kSpacePunct(R"( +([,.!?;:]))");
+    std::string out = std::regex_replace(text, kBracketTag, " ");
+    out = std::regex_replace(out, kMultiSpace, " ");
+    out = std::regex_replace(out, kSpacePunct, "$1");
+    const size_t first = out.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    const size_t last = out.find_last_not_of(" \t\r\n");
+    return out.substr(first, last - first + 1);
+}
+
+void build_refcomp_overrides(const Hparams & hp, Refcomp & refcomp, const Rows & rows,
+                             std::vector<float> & overrides, std::vector<uint8_t> & mask,
+                             runtime::CacheSlots<uint64_t, std::vector<float>> & cache) {
+    overrides.clear();
+    mask.clear();
+    if (rows.ctx.empty()) return;
+    overrides.assign(static_cast<size_t>(rows.n) * static_cast<size_t>(hp.n_embd), 0.0f);
+    mask.assign(static_cast<size_t>(rows.n), 0);
+    for (const auto & segment : rows.ctx) {
+        uint64_t key = 1469598103934665603ull;
+        key = fnv1a(key, &segment.x, sizeof(segment.x));
+        key = fnv1a(key, segment.latents.data(), segment.latents.size() * sizeof(float));
+        const std::vector<float> * encoded = cache.find(key);
+        std::vector<float> computed;
+        if (!encoded) {
+            computed = refcomp.encode(segment.latents, segment.x);
+            cache.put(key, computed);
+            encoded = &computed;
+        }
+        if (encoded->size() != static_cast<size_t>(segment.rows) * static_cast<size_t>(hp.n_embd)) {
+            throw std::runtime_error("zonos3_small: reference rows do not match the prompt layout");
+        }
+        std::copy(encoded->begin(), encoded->end(), overrides.begin() + static_cast<std::ptrdiff_t>(segment.row) * hp.n_embd);
+        std::fill(mask.begin() + segment.row, mask.begin() + segment.row + segment.rows, uint8_t{1});
+    }
+}
+
 // Runs `prompt` through the backbone; `on_frames` receives undelayed frames as they complete and `on_text` text deltas.
 template <typename Generation>
 Generation run_prompt(const Hparams & hp, Backbone & backbone, Refcomp & refcomp,
+                      runtime::CacheSlots<uint64_t, std::vector<float>> & refcomp_cache,
                       Prompt & prompt, const Sampling & audio_sampling, const Sampling & text_sampling,
                       uint32_t seed, const std::function<void(const std::vector<int32_t> &)> & on_frames,
-                      const std::function<void(const std::string &)> & on_text) {
+                      const std::function<void(const std::string &)> & on_text,
+                      const std::vector<CfgTwin> & twins = {}) {
     Generation out;
     auto & program = *prompt.program;
     const auto rows = build_rows(prompt.ops);
     out.prompt_rows = rows.n;
-    const int budget = std::min(program.max_rows, hp.n_ctx_train - rows.n);
+    std::vector<Rows> twin_rows;
+    twin_rows.reserve(twins.size());
+    int max_prompt_rows = rows.n;
+    for (const auto & twin : twins) {
+        twin_rows.push_back(build_rows(twin.prompt.ops));
+        max_prompt_rows = std::max(max_prompt_rows, twin_rows.back().n);
+    }
+    const int budget = std::min(program.max_rows, hp.n_ctx_train - max_prompt_rows);
     if (budget < 1) {
-        throw runtime::InvalidRequestError("zonos3_small: the prompt has " + std::to_string(rows.n) + " rows; the model accepts " +
+        throw runtime::InvalidRequestError("zonos3_small: the prompt has " + std::to_string(max_prompt_rows) + " rows; the model accepts " +
                                            std::to_string(hp.n_ctx_train));
     }
     const auto prefill_started = Clock::now();
     std::vector<float> overrides;
     std::vector<uint8_t> mask;
-    if (!rows.ctx.empty()) {
-        overrides.assign(static_cast<size_t>(rows.n) * static_cast<size_t>(hp.n_embd), 0.0f);
-        mask.assign(static_cast<size_t>(rows.n), 0);
-        for (const auto & segment : rows.ctx) {
-            const auto encoded = refcomp.encode(segment.latents, segment.x);
-            if (encoded.size() != static_cast<size_t>(segment.rows) * static_cast<size_t>(hp.n_embd)) {
-                throw std::runtime_error("zonos3_small: reference rows do not match the prompt layout");
-            }
-            std::copy(encoded.begin(), encoded.end(), overrides.begin() + static_cast<std::ptrdiff_t>(segment.row) * hp.n_embd);
-            std::fill(mask.begin() + segment.row, mask.begin() + segment.row + segment.rows, uint8_t{1});
-        }
-    }
-    backbone.begin(rows.n + budget);
+    const int num_branches = 1 + static_cast<int>(twins.size());
+    backbone.begin(max_prompt_rows + budget, num_branches);
+
+    const bool guided = !twins.empty();
     std::vector<float> logits;
-    backbone.feed(rows.tokens.data(), rows.n, overrides.empty() ? nullptr : overrides.data(),
-                  mask.empty() ? nullptr : mask.data(), head_for(program.mode()), logits);
+    std::vector<float> hiddens_batch(static_cast<size_t>(num_branches) * static_cast<size_t>(hp.n_embd));
+    std::vector<float> hidden_tmp;
+    std::vector<float> logits_batch;
+    const size_t audio_logits_size = static_cast<size_t>(hp.n_codebooks) * static_cast<size_t>(hp.audio_vocab);
+
+    auto run_guided_step = [&](bool is_audio_head, auto && feed_branch) {
+        if (!guided) {
+            feed_branch(0, head_for(is_audio_head ? Mode::Audio : Mode::Text), logits);
+            return;
+        }
+        if (is_audio_head) {
+            for (int b = 0; b < num_branches; ++b) {
+                backbone.select_branch(b);
+                feed_branch(b, Head::Hidden, hidden_tmp);
+                std::copy(hidden_tmp.begin(), hidden_tmp.end(),
+                          hiddens_batch.begin() + static_cast<std::ptrdiff_t>(b) * hp.n_embd);
+            }
+            backbone.select_branch(0);
+            backbone.eval_audio_head_batch(hiddens_batch.data(), num_branches, logits_batch);
+            logits.resize(audio_logits_size);
+            const float * main_l = logits_batch.data();
+            for (size_t j = 0; j < audio_logits_size; ++j) {
+                float x = main_l[j];
+                for (size_t b = 0; b < twins.size(); ++b) {
+                    const float * twin_l = logits_batch.data() + (b + 1) * audio_logits_size;
+                    x += (twins[b].scale - 1.0f) * (main_l[j] - twin_l[j]);
+                }
+                logits[j] = x;
+            }
+        } else {
+            for (int b = 1; b < num_branches; ++b) {
+                backbone.select_branch(b);
+                feed_branch(b, Head::None, hidden_tmp);
+            }
+            backbone.select_branch(0);
+            feed_branch(0, Head::Text, logits);
+        }
+    };
+
+    run_guided_step(program.mode() == Mode::Audio, [&](int b, Head h, std::vector<float> & dst) {
+        const Rows & r = b == 0 ? rows : twin_rows[static_cast<size_t>(b - 1)];
+        build_refcomp_overrides(hp, refcomp, r, overrides, mask, refcomp_cache);
+        backbone.feed(r.tokens.data(), r.n, overrides.empty() ? nullptr : overrides.data(),
+                      mask.empty() ? nullptr : mask.data(), h, dst);
+    });
     out.prefill_ms = elapsed_ms(prefill_started);
 
     const auto decode_started = Clock::now();
@@ -336,7 +433,7 @@ Generation run_prompt(const Hparams & hp, Backbone & backbone, Refcomp & refcomp
         if (events.finished) out.finish_reason = *events.finished;
         const auto next = program.mode();
         if (next == Mode::Done) break;
-        if (backbone.position() + static_cast<int>(program.pending.size()) > rows.n + budget) {
+        if (backbone.position() + static_cast<int>(program.pending.size()) > max_prompt_rows + budget) {
             out.finish_reason = "length";
             break;
         }
@@ -344,7 +441,9 @@ Generation run_prompt(const Hparams & hp, Backbone & backbone, Refcomp & refcomp
         for (const auto & row : program.pending) feed.insert(feed.end(), row.begin(), row.end());
         const int n = static_cast<int>(program.pending.size());
         program.pending.clear();
-        backbone.feed(feed.data(), n, nullptr, nullptr, head_for(next), logits);
+        run_guided_step(next == Mode::Audio, [&](int /*b*/, Head h, std::vector<float> & dst) {
+            backbone.feed(feed.data(), n, nullptr, nullptr, h, dst);
+        });
     }
     if (out.finish_reason.empty()) out.finish_reason = "stop";
     out.decode_ms = elapsed_ms(decode_started);
@@ -382,26 +481,67 @@ runtime::TaskResult Session::synthesize(const runtime::TaskRequest & request, bo
     const int chunk_size = int_option(options, "text_chunk_size", 1000, 1);
     const bool pauses = bool_option(options, "pauses", false);
     const bool encode_only = bool_option(options, "encode_reference_only", false);
+    const float reference_cfg = float_option(options, "reference_cfg", 1.0f, 1.0f, 5.0f);
+    const float instruction_cfg = float_option(options, "instruction_cfg", 1.0f, 1.0f, 5.0f);
+    const float tag_cfg = float_option(options, "tag_cfg", 1.0f, 1.0f, 5.0f);
     std::vector<std::string> instructions;
     if (const auto text = string_option(options, "instruction"); !text.empty()) instructions.push_back(text);
 
-    // Voice: reference audio or its latents, with an optional transcript.
+    // Voice(s): reference_voices_json (multi-speaker), or single reference audio / latents.
+    const auto voices_json = runtime::find_option(options, {"reference_voices_json"});
     const auto latents_file = runtime::find_option(options, {"reference_latents_file"});
     const bool has_audio = effective.voice && effective.voice->speaker && effective.voice->speaker->audio;
-    if (effective.voice && effective.voice->speaker && effective.voice->speaker->cached_voice_id && !has_audio) {
+    if (effective.voice && effective.voice->speaker && effective.voice->speaker->cached_voice_id && !has_audio && !voices_json) {
         throw runtime::InvalidRequestError("zonos3_small has no built-in voices; pass --voice-ref or reference_latents_file");
     }
     if (has_audio && latents_file) {
         throw runtime::InvalidRequestError("zonos3_small: give one voice source: --voice-ref or reference_latents_file");
     }
     if (encode_only && !has_audio) throw runtime::InvalidRequestError("zonos3_small encode_reference_only needs --voice-ref");
-    if (task_.task == runtime::VoiceTaskKind::VoiceCloning && !has_audio && !latents_file) {
-        throw runtime::InvalidRequestError("zonos3_small clone requires --voice-ref or reference_latents_file");
+    if (task_.task == runtime::VoiceTaskKind::VoiceCloning && !has_audio && !latents_file && !voices_json) {
+        throw runtime::InvalidRequestError("zonos3_small clone requires --voice-ref, reference_latents_file, or reference_voices_json");
     }
     const int dim = assets_->wave_encoder_hparams.latent_dim;
     std::vector<Reference> voices;
     std::optional<runtime::VoiceArtifact> voice_artifact;
-    if (has_audio || latents_file) {
+    if (voices_json && !voices_json->empty()) {
+        const auto parsed = client([&] { return json::parse(*voices_json); });
+        if (!parsed.is_array()) {
+            throw runtime::InvalidRequestError("zonos3_small reference_voices_json must be a JSON array");
+        }
+        const auto & arr = parsed.as_array();
+        if (arr.size() > 16) {
+            throw runtime::InvalidRequestError("zonos3_small supports at most 16 reference voices");
+        }
+        for (const auto & item : arr) {
+            if (!item.is_object()) {
+                throw runtime::InvalidRequestError("zonos3_small reference_voices_json items must be objects");
+            }
+            const std::string lf = json::optional_string(item, "latents_file", "");
+            const std::string af = json::optional_string(item, "audio_file", "");
+            if (lf.empty() == af.empty()) {
+                throw runtime::InvalidRequestError("zonos3_small reference_voices_json item needs exactly one of latents_file or audio_file");
+            }
+            Reference voice;
+            if (!lf.empty()) {
+                voice.latents = client([&] { return read_reference_latents_npy(lf, dim, kReferenceMaxFrames); });
+            } else {
+                const auto wav = client([&] { return audio::read_wav_f32(std::filesystem::path(af)); });
+                runtime::AudioBuffer buf{wav.sample_rate, wav.channels, wav.samples};
+                auto mono = mono_44k(buf, "reference audio");
+                const double seconds = static_cast<double>(mono.size()) / kSampleRate;
+                if (seconds < kReferenceMinSeconds) {
+                    throw runtime::InvalidRequestError("zonos3_small reference audio is " + std::to_string(seconds) +
+                                                       " s; at least 1 s is needed");
+                }
+                mono.resize(std::min(mono.size(), static_cast<size_t>(kReferenceMaxSeconds * kSampleRate)));
+                voice.latents = encode_audio(mono);
+            }
+            voice.frames = static_cast<int>(voice.latents.size() / static_cast<size_t>(dim));
+            voice.transcript = json::optional_string(item, "transcript", "");
+            voices.push_back(std::move(voice));
+        }
+    } else if (has_audio || latents_file) {
         Reference voice;
         if (latents_file) {
             voice.latents = client([&] { return read_reference_latents_npy(*latents_file, dim, kReferenceMaxFrames); });
@@ -462,8 +602,28 @@ runtime::TaskResult Session::synthesize(const runtime::TaskRequest & request, bo
         const auto & text = chunks[index].text_input->text;
         if (text.empty()) continue;
         // Engine.speak: the frame budget of the span, or of all turns together in a paused dialogue.
+        const int frame_budget = max_frames_option.value_or(chunk_max_frames(text));
         auto prompt = tts_prompt(tokenizer_, text, voices, instructions, pauses, {},
-                                 max_frames_option.value_or(chunk_max_frames(text)), assets_->refcomp_hparams.x_tts);
+                                 frame_budget, assets_->refcomp_hparams.x_tts);
+        std::vector<CfgTwin> cfg_twins;
+        if (reference_cfg > 1.0f && !voices.empty()) {
+            cfg_twins.push_back({tts_prompt(tokenizer_, text, {}, instructions, pauses, {},
+                                            frame_budget, assets_->refcomp_hparams.x_tts),
+                                 reference_cfg});
+        }
+        if (instruction_cfg > 1.0f && !instructions.empty()) {
+            cfg_twins.push_back({tts_prompt(tokenizer_, text, voices, {}, pauses, {},
+                                            frame_budget, assets_->refcomp_hparams.x_tts),
+                                 instruction_cfg});
+        }
+        if (tag_cfg > 1.0f && has_bracket_tag(text)) {
+            const std::string untagged = strip_bracket_tags(text);
+            if (!untagged.empty() && untagged != text) {
+                cfg_twins.push_back({tts_prompt(tokenizer_, untagged, voices, instructions, pauses, {},
+                                                frame_budget, assets_->refcomp_hparams.x_tts),
+                                     tag_cfg});
+            }
+        }
         Zonos3DecoderStream decoder(*decoder_);
         runtime::StreamingAudioController<int32_t> controller;
         auto post = [&](std::vector<float> pcm) {
@@ -481,13 +641,14 @@ runtime::TaskResult Session::synthesize(const runtime::TaskRequest & request, bo
                              [&] { return runtime::AudioBuffer{kSampleRate, 1, post(decoder.flush())}; });
         }
         std::vector<int32_t> frames;
-        const auto generation = run_prompt<Generation>(hp, *backbone_, *refcomp_, prompt, audio_sampling, kTextDefault,
+        const auto generation = run_prompt<Generation>(hp, *backbone_, *refcomp_, refcomp_cache_, prompt, audio_sampling, kTextDefault,
             seed + static_cast<uint32_t>(index),
             [&](const std::vector<int32_t> & complete) {
                 frames.insert(frames.end(), complete.begin(), complete.end());
                 if (streaming) controller.push(complete);
             },
-            [](const std::string &) {});
+            [](const std::string &) {},
+            cfg_twins);
         prefill_ms += generation.prefill_ms;
         decode_ms += generation.decode_ms;
         if (generation.finish_reason == "length") finish = "length";
@@ -582,7 +743,7 @@ runtime::TaskResult Session::transcribe(const runtime::TaskRequest & request) {
         auto prompt = asr_prompt(tokenizer_, audio, assets_->refcomp_hparams.x_user, window_instructions, pauses,
                                  max_tokens);
         std::string text;
-        const auto generation = run_prompt<Generation>(hp, *backbone_, *refcomp_, prompt, kAudioDefault, text_sampling,
+        const auto generation = run_prompt<Generation>(hp, *backbone_, *refcomp_, refcomp_cache_, prompt, kAudioDefault, text_sampling,
             seed + static_cast<uint32_t>(windows), [](const std::vector<int32_t> &) {},
             [&](const std::string & delta) { text += delta; });
         prefill_ms += generation.prefill_ms;
